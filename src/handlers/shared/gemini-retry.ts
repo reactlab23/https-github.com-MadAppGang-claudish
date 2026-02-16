@@ -16,6 +16,8 @@ export interface RetryConfig {
   maxRetries?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** When true, return 429 responses immediately instead of retrying (let KeyPool handle rotation) */
+  skipRetryOn429?: boolean;
 }
 
 export interface RetryResult {
@@ -137,7 +139,7 @@ export async function fetchWithRetry(
   config: RetryConfig = {},
   logPrefix = "[GeminiRetry]"
 ): Promise<RetryResult> {
-  const { maxRetries = 5, baseDelayMs = 2000, maxDelayMs = 30000 } = config;
+  const { maxRetries = 5, baseDelayMs = 2000, maxDelayMs = 30000, skipRetryOn429 = false } = config;
 
   // Get queue instance - only used for first attempt
   const queue = GeminiRequestQueue.getInstance();
@@ -160,6 +162,12 @@ export async function fetchWithRetry(
     if (response.status === 429) {
       lastErrorText = await response.text();
       log(`${logPrefix} Rate limit hit (attempt ${attempt + 1}): ${lastErrorText}`);
+
+      // When using key rotation, return 429 immediately so KeyPool can try the next key
+      if (skipRetryOn429) {
+        log(`${logPrefix} skipRetryOn429 enabled, returning 429 for key rotation`);
+        break;
+      }
 
       // Check if this is a terminal quota limit (daily limit)
       if (isTerminalQuotaLimit(lastErrorText)) {

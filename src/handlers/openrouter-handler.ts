@@ -3,6 +3,7 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ModelHandler } from "./types.js";
+import { KeyPool } from "./shared/key-pool.js";
 import { AdapterManager } from "../adapters/adapter-manager.js";
 import { MiddlewareManager, GeminiThoughtSignatureMiddleware } from "../middleware/index.js";
 import { transformOpenAIToClaude, removeUriFormat } from "../transform.js";
@@ -20,7 +21,7 @@ const OPENROUTER_HEADERS = {
 
 export class OpenRouterHandler implements ModelHandler {
   private targetModel: string;
-  private apiKey?: string;
+  private keyPool: KeyPool;
   private adapterManager: AdapterManager;
   private middlewareManager: MiddlewareManager;
   private contextWindowCache = new Map<string, number>();
@@ -31,7 +32,7 @@ export class OpenRouterHandler implements ModelHandler {
 
   constructor(targetModel: string, apiKey: string | undefined, port: number) {
     this.targetModel = targetModel;
-    this.apiKey = apiKey;
+    this.keyPool = new KeyPool(apiKey || "", "OpenRouter");
     this.port = port;
     this.adapterManager = new AdapterManager(targetModel);
     this.middlewareManager = new MiddlewareManager();
@@ -151,17 +152,35 @@ export class OpenRouterHandler implements ModelHandler {
 
     let response: Response;
     try {
-      response = await this.queue.enqueue(() =>
-        fetch(OPENROUTER_API_URL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${this.apiKey}`,
-            ...OPENROUTER_HEADERS,
-          },
-          body: JSON.stringify(openRouterPayload),
-        })
-      );
+      if (this.keyPool.hasKeys() && this.keyPool.keyCount() > 1) {
+        log(`[OpenRouter] Using key pool with ${this.keyPool.keyCount()} keys`);
+
+        response = await this.keyPool.executeWithFailover(async (key) => {
+          return await this.queue.enqueue(() =>
+            fetch(OPENROUTER_API_URL, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${key}`,
+                ...OPENROUTER_HEADERS,
+              },
+              body: JSON.stringify(openRouterPayload),
+            })
+          );
+        });
+      } else {
+        response = await this.queue.enqueue(() =>
+          fetch(OPENROUTER_API_URL, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${this.keyPool.getCurrentKey()}`,
+              ...OPENROUTER_HEADERS,
+            },
+            body: JSON.stringify(openRouterPayload),
+          })
+        );
+      }
     } catch (fetchError: any) {
       // Network error (connection closed, timeout, DNS failure, etc.)
       log(`[OpenRouter] Fetch error: ${fetchError.message || fetchError}`);
