@@ -4,25 +4,30 @@
  * Transport concerns:
  * - x-goog-api-key header
  * - Endpoint URL with {model} substitution
- * - GeminiRequestQueue for rate limiting
+ * - Rate limiting via onResponse override (parses quotaResetDelay from 429)
  * - gemini-sse stream format
  */
 
-import type { ProviderTransport, StreamFormat } from "./types.js";
+import type { StreamFormat } from "./types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
-import { GeminiRequestQueue } from "../../handlers/shared/gemini-queue.js";
-import { log } from "../../logger.js";
+import { BaseTransport } from "./base.js";
+import type { QueueState } from "../../handlers/shared/request-queue.js";
 
-export class GeminiProviderTransport implements ProviderTransport {
+export class GeminiProviderTransport extends BaseTransport {
   readonly name = "gemini";
   readonly displayName = "Gemini API";
   readonly streamFormat: StreamFormat = "gemini-sse";
+  readonly tokenStrategy = "standard" as const;
 
   private provider: RemoteProvider;
   private apiKey: string;
   private modelName: string;
 
   constructor(provider: RemoteProvider, modelName: string, apiKey: string) {
+    super("gemini", {
+      baseDelayMs: 1000,
+      maxDelayMs: 10000,
+    });
     this.provider = provider;
     this.modelName = modelName;
     this.apiKey = apiKey;
@@ -39,13 +44,33 @@ export class GeminiProviderTransport implements ProviderTransport {
     };
   }
 
-  /**
-   * Rate-limited request via GeminiRequestQueue singleton.
-   * Serializes all Gemini requests to prevent quota exhaustion.
-   */
-  async enqueueRequest(fetchFn: () => Promise<Response>): Promise<Response> {
-    const queue = GeminiRequestQueue.getInstance();
-    return queue.enqueue(fetchFn);
+  protected override onResponse(response: Response, state: QueueState): boolean {
+    if (response.status !== 429) return false;
+    try {
+      response.clone().text().then(text => {
+        const data = JSON.parse(text);
+        const detail = data?.error?.details?.find((d: any) => d.quotaResetDelay);
+        if (detail?.quotaResetDelay) {
+          const match = detail.quotaResetDelay.match(/(\d+(?:\.\d+)?)/);
+          if (match) {
+            state.currentDelayMs = Math.min(
+              Math.max(Math.ceil(parseFloat(match[1]) * 1000), state.baseDelayMs),
+              state.maxDelayMs,
+            );
+          }
+        }
+      }).catch(() => {});
+    } catch {}
+    return true;
+  }
+
+  getNonStreamingEndpoint(_model?: string): string {
+    const apiPath = this.provider.apiPath
+      .replace("{model}", this.modelName)
+      .replace(":streamGenerateContent", ":generateContent");
+    const url = new URL(apiPath, this.provider.baseUrl);
+    url.searchParams.delete("alt");
+    return url.toString();
   }
 }
 

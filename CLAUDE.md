@@ -80,41 +80,46 @@ Claudish supports local models via:
 
 Local model APIs (LM Studio, Ollama) report `prompt_tokens` as the **full conversation context** each request, not incremental tokens. The `writeTokenFile` function uses assignment (`=`) not accumulation (`+=`) for input tokens to handle this correctly.
 
-## Three-Layer Adapter Architecture (v5.14.0+)
+## Three-Layer Provider Architecture
 
-The translation pipeline has three decoupled layers:
+All provider-specific logic lives in `providers/provider-profiles.ts`. Four resolvers and one effective-definition resolver. `createHandlerForProvider(def, modelName, apiKey, targetModel, port, opts)` composes them into a ComposedHandler.
 
-### Layer 1: FormatConverter — wire format translation
-Translates between Claude API format and target model's wire format (messages, tools, payload).
-Each converter declares its stream format via `getStreamFormat()`.
-- **Interface**: `adapters/format-converter.ts`
-- **Implementations**: OpenAIAdapter, AnthropicPassthroughAdapter, GeminiAdapter, CodexAdapter, OllamaCloudAdapter, LiteLLMAdapter
-- **Message/tool conversion**: `handlers/shared/format/openai-messages.ts`, `openai-tools.ts`
+### Layer 1: APIFormat — wire format
+- **Base**: `BaseAPIFormat` (`adapters/base-api-format.ts`)
+- **Classes**: OpenAIAPIFormat, AnthropicAPIFormat, GeminiAPIFormat, CodexAPIFormat, OllamaAPIFormat, LiteLLMAPIFormat, OpenRouterAPIFormat
+- **Resolver**: `resolveAPIFormat(def, modelName)` switches on `def.transport`
+- **Key methods**: `convertMessages()`, `convertTools()`, `buildPayload()`, `getStreamFormat()`, `parseResponse()`
 
-### Layer 2: ModelTranslator — model dialect translation
-Translates model-specific dialect differences (context windows, thinking→reasoning_effort, vision rules).
-- **Interface**: `adapters/model-translator.ts`
-- **Implementations**: GLMAdapter, GrokAdapter, MiniMaxAdapter, DeepSeekAdapter, QwenAdapter, CodexAdapter
-- **Selection**: `AdapterManager` auto-selects based on model ID
+### Layer 2: ModelDialect — model quirks
+- **Base**: `BaseModelDialect` (`adapters/base-model-dialect.ts`)
+- **Classes**: GrokModelDialect, GeminiModelDialect, DeepSeekModelDialect, QwenModelDialect, MiniMaxModelDialect, GLMModelDialect, XiaomiModelDialect
+- **Resolver**: `resolveModelDialect(modelId)` matches model family patterns
+- **Key methods**: `processTextContent()`, `getContextWindow()`, `supportsVision()`, `prepareRequest()`
 
 ### Layer 3: ProviderTransport — HTTP transport
-Handles auth, endpoints, headers, rate limiting. Optionally overrides stream format for aggregators.
-- **Interface**: `providers/transport/types.ts`
-- **Stream format override**: LiteLLM and OpenRouter implement `overrideStreamFormat()` → `"openai-sse"`
+- **Base**: `BaseTransport` (`providers/transport/base.ts`) owns a `RequestQueue`
+- **Subclasses**: `ApiKeyTransport` (Bearer auth), `OAuthTransport` (token refresh)
+- **Classes**: OpenAI, Gemini, CodeAssist, Anthropic, OpenRouter, OllamaCloud, LiteLLM, Vertex, Poe, Local, Zen, KimiCoding
+- **Resolver**: `resolveTransport(def, modelName, apiKey)` switches on `def.transport`
+- **Rate limiting**: `onResponse()`, `shouldRetry()`, `calculateDelay()` as overridable methods (Gemini parses quotaResetDelay, OpenRouter tracks X-RateLimit headers)
 
-### Composition in ComposedHandler
-```
-ComposedHandler = FormatConverter (explicit adapter) + ModelTranslator (auto-selected) + ProviderTransport
-```
+### How to add a provider
+1. Add entry to `BUILTIN_PROVIDERS` in `provider-definitions.ts` with `transport` type
+2. Add case to `resolveTransport` and `resolveAPIFormat` in `provider-profiles.ts`
+3. If model has quirks, add case to `resolveModelDialect` and create a ModelDialect class
+4. If transport needs custom auth/queue behavior, create a transport subclass extending `BaseTransport`
 
-**Stream parser selection** (3-tier priority):
+### Additional resolvers
+- `resolveMiddlewares(modelId)`: selects middleware instances (e.g., GeminiThoughtSignatureMiddleware for Gemini models)
+- `resolveEffective(def, modelName, apiKey)`: handles definition swaps (zen + minimax) and publicKeyFallback
+- `resolveModelDialect(modelId)`: returns `BaseModelDialect | null` (null = no dialect quirks)
+
+### Stream parser selection
 ```typescript
-transport.overrideStreamFormat() ?? modelAdapter.getStreamFormat() ?? providerAdapter.getStreamFormat()
+transport.overrideStreamFormat() ?? modelAdapter.getStreamFormat() ?? adapter.getStreamFormat()
 ```
 
-**Adding a new provider**: Add one entry to `PROVIDER_PROFILES` table in `providers/provider-profiles.ts`.
-**Adding a new model**: Create a ModelTranslator adapter, register in `adapters/adapter-manager.ts`.
-**Verifying wiring**: `claudish --probe <model>` shows the full adapter composition.
+**Verifying wiring**: `claudish --probe <model>` shows the full composition.
 
 ### Stream Parsers
 Located in `handlers/shared/stream-parsers/`:

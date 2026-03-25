@@ -1395,9 +1395,9 @@ async function probeModelRouting(models: string[], jsonOutput: boolean): Promise
       const providerName = firstReadyRoute.provider;
 
       // Resolve model name from the model spec (strip provider prefix if present)
-      const { resolveRemoteProvider } = await import("./providers/remote-provider-registry.js");
-      const resolvedSpec = resolveRemoteProvider(firstReadyRoute.modelSpec);
-      const modelName = resolvedSpec?.modelName || parsed.model;
+      const { parseModelSpec: parseSpec } = await import("./providers/model-parser.js");
+      const resolvedSpec = parseSpec(firstReadyRoute.modelSpec);
+      const modelName = resolvedSpec.model || parsed.model;
 
       // Determine format adapter from provider name (mirrors provider-profiles.ts)
       let formatAdapterName = "OpenAIAPIFormat";
@@ -1430,10 +1430,9 @@ async function probeModelRouting(models: string[], jsonOutput: boolean): Promise
         declaredStreamFormat = "openai-sse";
       }
 
-      // Get model dialect via DialectManager
-      const { DialectManager } = await import("./adapters/dialect-manager.js");
-      const adapterManager = new DialectManager(modelName);
-      const modelTranslator = adapterManager.getAdapter();
+      // Get model dialect via resolveModelDialect
+      const { resolveModelDialect } = await import("./providers/provider-profiles.js");
+      const modelTranslator = resolveModelDialect(modelName);
       const modelTranslatorName = modelTranslator.getName();
 
       // Transport overrides (aggregators that normalize responses to openai-sse)

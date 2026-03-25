@@ -10,9 +10,9 @@
  */
 
 import type { RemoteProvider } from "../handlers/shared/remote-provider-types.js";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -83,6 +83,9 @@ export interface ProviderDefinition {
   oauthFallback?: string;
   /** Whether this is a local provider (no API key needed) */
   isLocal?: boolean;
+  /** Whether model names for this provider may contain vendor prefixes (e.g., "google/gemini-2.0-flash")
+   *  that should be preserved during catalog resolution. Used by aggregators like OpenRouter and LiteLLM. */
+  preserveVendorPrefix?: boolean;
   /** Whether this provider supports direct API access (not just via OpenRouter) */
   isDirectApi?: boolean;
   /** Shortest @ prefix for handler creation (reverse of shortcuts) */
@@ -161,6 +164,23 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
     description: "Direct OpenAI API (oai@)",
   },
 
+  // ── GitHub Models (OpenAI-compatible) ────────────────────────────────
+  {
+    name: "github-models",
+    displayName: "GitHub Models",
+    transport: "openai",
+    baseUrl: "https://models.github.ai/inference",
+    apiPath: "/chat/completions",
+    apiKeyEnvVar: "GITHUB_MODELS_TOKEN",
+    apiKeyDescription: "GitHub Fine-Grained PAT",
+    apiKeyUrl: "https://github.com/settings/tokens",
+    shortcuts: ["gh"],
+    shortestPrefix: "gh",
+    legacyPrefixes: [{ prefix: "gh/", stripPrefix: true }],
+    isDirectApi: true,
+    description: "GitHub Models (gh@)",
+  },
+
   // ── OpenRouter ─────────────────────────────────────────────────────
   {
     name: "openrouter",
@@ -180,6 +200,7 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
       "X-Title": "Claudish - OpenRouter Proxy",
     },
     isDirectApi: true,
+    preserveVendorPrefix: true,
     description: "580+ models, default backend (or@)",
   },
 
@@ -408,6 +429,21 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
     description: "OpenCode Zen (zen@) - free models",
   },
 
+  // ── OpenCode Zen MiniMax (internal variant, swapped by resolveEffective) ──
+  {
+    name: "opencode-zen-minimax",
+    displayName: "OpenCode Zen (MiniMax)",
+    shortcuts: [],
+    legacyPrefixes: [],
+    baseUrl: process.env.OPENCODE_BASE_URL || "https://opencode.ai/zen",
+    apiPath: "/v1/messages",
+    apiKeyEnvVar: "OPENCODE_API_KEY",
+    apiKeyDescription: "OpenCode API Key",
+    apiKeyUrl: "https://opencode.ai",
+    transport: "anthropic",
+    publicKeyFallback: "public",
+  },
+
   // ── OpenCode Zen Go (lite plan) ────────────────────────────────────
   {
     name: "opencode-zen-go",
@@ -428,6 +464,21 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
     ],
     isDirectApi: true,
     description: "OpenCode Zen Go plan (zengo@)",
+  },
+
+  // ── OpenCode Zen Go MiniMax (internal variant, swapped by resolveEffective) ──
+  {
+    name: "opencode-zen-go-minimax",
+    displayName: "OpenCode Zen Go (MiniMax)",
+    shortcuts: [],
+    legacyPrefixes: [],
+    baseUrl: process.env.OPENCODE_BASE_URL ? process.env.OPENCODE_BASE_URL.replace("/zen", "/zen/go") : "https://opencode.ai/zen/go",
+    apiPath: "/v1/messages",
+    apiKeyEnvVar: "OPENCODE_API_KEY",
+    apiKeyDescription: "OpenCode API Key",
+    apiKeyUrl: "https://opencode.ai",
+    transport: "anthropic",
+    publicKeyFallback: "public",
   },
 
   // ── Vertex AI ──────────────────────────────────────────────────────
@@ -469,6 +520,7 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
       { prefix: "ll/", stripPrefix: true },
     ],
     isDirectApi: true,
+    preserveVendorPrefix: true,
     description: "LiteLLM proxy (ll@, litellm@)",
   },
 
@@ -608,100 +660,122 @@ export const BUILTIN_PROVIDERS: ProviderDefinition[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Lazy-cached derived accessors
+// Pre-computed derived maps (built once at module load)
 // ---------------------------------------------------------------------------
 
-let _shortcutsCache: Record<string, string> | null = null;
-let _legacyPrefixCache: Array<{
+/** Provider name -> definition lookup. */
+export const PROVIDERS_BY_NAME: Map<string, ProviderDefinition> = (() => {
+  const m = new Map<string, ProviderDefinition>();
+  for (const def of BUILTIN_PROVIDERS) m.set(def.name, def);
+  return m;
+})();
+
+/** Shortcut -> canonical provider name. */
+export const PROVIDER_SHORTCUTS: Record<string, string> = (() => {
+  const r: Record<string, string> = {};
+  for (const def of BUILTIN_PROVIDERS) {
+    for (const s of def.shortcuts) r[s] = def.name;
+  }
+  return r;
+})();
+
+/** Legacy prefix patterns for backwards compatibility. */
+export const LEGACY_PREFIX_PATTERNS: Array<{
   prefix: string;
   provider: string;
   stripPrefix: boolean;
-}> | null = null;
-let _nativeModelPatternsCache: Array<{ pattern: RegExp; provider: string }> | null = null;
-let _providerByNameCache: Map<string, ProviderDefinition> | null = null;
-let _directApiProvidersCache: Set<string> | null = null;
-let _localProvidersCache: Set<string> | null = null;
-
-function ensureProviderByNameCache(): Map<string, ProviderDefinition> {
-  if (!_providerByNameCache) {
-    _providerByNameCache = new Map();
-    for (const def of BUILTIN_PROVIDERS) {
-      _providerByNameCache.set(def.name, def);
+}> = (() => {
+  const a: Array<{ prefix: string; provider: string; stripPrefix: boolean }> = [];
+  for (const def of BUILTIN_PROVIDERS) {
+    for (const lp of def.legacyPrefixes) {
+      a.push({ prefix: lp.prefix, provider: def.name, stripPrefix: lp.stripPrefix });
     }
   }
-  return _providerByNameCache;
-}
+  return a;
+})();
 
 /**
- * Get the shortcuts → canonical provider name mapping.
- * Replaces PROVIDER_SHORTCUTS in model-parser.ts.
- */
-export function getShortcuts(): Record<string, string> {
-  if (!_shortcutsCache) {
-    _shortcutsCache = {};
-    for (const def of BUILTIN_PROVIDERS) {
-      for (const shortcut of def.shortcuts) {
-        _shortcutsCache[shortcut] = def.name;
-      }
-    }
-  }
-  return _shortcutsCache;
-}
-
-/**
- * Get legacy prefix patterns for backwards compatibility.
- * Replaces LEGACY_PREFIX_PATTERNS in model-parser.ts.
- */
-export function getLegacyPrefixPatterns(): Array<{
-  prefix: string;
-  provider: string;
-  stripPrefix: boolean;
-}> {
-  if (!_legacyPrefixCache) {
-    _legacyPrefixCache = [];
-    for (const def of BUILTIN_PROVIDERS) {
-      for (const lp of def.legacyPrefixes) {
-        _legacyPrefixCache.push({
-          prefix: lp.prefix,
-          provider: def.name,
-          stripPrefix: lp.stripPrefix,
-        });
-      }
-    }
-  }
-  return _legacyPrefixCache;
-}
-
-/**
- * Get native model patterns for auto-detection.
- * Replaces NATIVE_MODEL_PATTERNS in model-parser.ts.
- *
- * Order follows the definition order in BUILTIN_PROVIDERS.
+ * Native model patterns for auto-detection.
+ * Order follows BUILTIN_PROVIDERS definition order.
  * kimi-coding's pattern (kimi-for-coding$) comes before kimi's (kimi-*) because
  * kimi-coding is defined earlier in BUILTIN_PROVIDERS.
  */
-export function getNativeModelPatterns(): Array<{ pattern: RegExp; provider: string }> {
-  if (!_nativeModelPatternsCache) {
-    _nativeModelPatternsCache = [];
-    for (const def of BUILTIN_PROVIDERS) {
-      if (def.nativeModelPatterns) {
-        for (const np of def.nativeModelPatterns) {
-          _nativeModelPatternsCache.push({
-            pattern: np.pattern,
-            provider: def.name,
-          });
-        }
+export const NATIVE_MODEL_PATTERNS: Array<{ pattern: RegExp; provider: string }> = (() => {
+  const a: Array<{ pattern: RegExp; provider: string }> = [];
+  for (const def of BUILTIN_PROVIDERS) {
+    if (def.nativeModelPatterns) {
+      for (const np of def.nativeModelPatterns) {
+        a.push({ pattern: np.pattern, provider: def.name });
       }
     }
   }
-  return _nativeModelPatternsCache;
+  return a;
+})();
+
+/** API key env var + metadata per provider. */
+export const API_KEY_INFO: Record<string, {
+  envVar: string;
+  description: string;
+  url: string;
+  aliases?: string[];
+  oauthFallback?: string;
+}> = (() => {
+  const r: Record<string, { envVar: string; description: string; url: string; aliases?: string[]; oauthFallback?: string }> = {};
+  for (const def of BUILTIN_PROVIDERS) {
+    r[def.name] = {
+      envVar: def.apiKeyEnvVar,
+      description: def.apiKeyDescription,
+      url: def.apiKeyUrl,
+      aliases: def.apiKeyAliases,
+      oauthFallback: def.oauthFallback,
+    };
+  }
+  return r;
+})();
+
+/** Display name per provider. */
+export const PROVIDER_DISPLAY_NAMES: Record<string, string> = (() => {
+  const r: Record<string, string> = {};
+  for (const def of BUILTIN_PROVIDERS) r[def.name] = def.displayName;
+  return r;
+})();
+
+/** Set of local provider names. */
+const LOCAL_PROVIDERS: Set<string> = (() => {
+  const s = new Set<string>();
+  for (const def of BUILTIN_PROVIDERS) {
+    if (def.isLocal) s.add(def.name);
+  }
+  return s;
+})();
+
+/** Set of direct API provider names. */
+const DIRECT_API_PROVIDERS: Set<string> = (() => {
+  const s = new Set<string>();
+  for (const def of BUILTIN_PROVIDERS) {
+    if (def.isDirectApi) s.add(def.name);
+  }
+  return s;
+})();
+
+// ---------------------------------------------------------------------------
+// Getter functions
+// ---------------------------------------------------------------------------
+
+/** Get a provider definition by canonical name. */
+export function getProviderByName(name: string): ProviderDefinition | undefined {
+  return PROVIDERS_BY_NAME.get(name);
 }
 
 /**
- * Get a provider definition by canonical name.
+ * Get a provider definition by RemoteProvider name (handles google/gemini reverse mapping).
+ * RemoteProvider.name uses "gemini" for the google provider; this looks up the original definition.
  */
-export function getProviderByName(name: string): ProviderDefinition | undefined {
-  return ensureProviderByNameCache().get(name);
+export function getProviderDefinitionByRemoteName(remoteName: string): ProviderDefinition | undefined {
+  const direct = PROVIDERS_BY_NAME.get(remoteName);
+  if (direct) return direct;
+  if (remoteName === "gemini") return PROVIDERS_BY_NAME.get("google");
+  return undefined;
 }
 
 /**
@@ -753,15 +827,7 @@ export function getEffectiveBaseUrl(def: ProviderDefinition): string {
  * Replaces LOCAL_PROVIDERS set in model-parser.ts.
  */
 export function isLocalTransport(providerName: string): boolean {
-  if (!_localProvidersCache) {
-    _localProvidersCache = new Set();
-    for (const def of BUILTIN_PROVIDERS) {
-      if (def.isLocal) {
-        _localProvidersCache.add(def.name);
-      }
-    }
-  }
-  return _localProvidersCache.has(providerName.toLowerCase());
+  return LOCAL_PROVIDERS.has(providerName.toLowerCase());
 }
 
 /**
@@ -769,15 +835,7 @@ export function isLocalTransport(providerName: string): boolean {
  * Replaces DIRECT_API_PROVIDERS set in model-parser.ts.
  */
 export function isDirectApiProvider(providerName: string): boolean {
-  if (!_directApiProvidersCache) {
-    _directApiProvidersCache = new Set();
-    for (const def of BUILTIN_PROVIDERS) {
-      if (def.isDirectApi) {
-        _directApiProvidersCache.add(def.name);
-      }
-    }
-  }
-  return _directApiProvidersCache.has(providerName.toLowerCase());
+  return DIRECT_API_PROVIDERS.has(providerName.toLowerCase());
 }
 
 /**
@@ -811,15 +869,6 @@ export function toRemoteProvider(def: ProviderDefinition): RemoteProvider {
  */
 export function getAllProviders(): ProviderDefinition[] {
   return BUILTIN_PROVIDERS;
-}
-
-/**
- * Get the shortest prefix for a provider (for @ syntax handler creation).
- * Replaces PROVIDER_TO_PREFIX in auto-route.ts.
- */
-export function getShortestPrefix(providerName: string): string {
-  const def = getProviderByName(providerName);
-  return def?.shortestPrefix || providerName;
 }
 
 /**
@@ -889,3 +938,124 @@ export function isProviderAvailableByName(providerName: string): boolean {
   if (!def) return false;
   return isProviderAvailable(def);
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic provider registration
+// ---------------------------------------------------------------------------
+
+/**
+ * Register a provider definition into all derived maps.
+ * Used for user-defined providers loaded from config.
+ */
+export function registerProvider(def: ProviderDefinition): void {
+  BUILTIN_PROVIDERS.push(def);
+  PROVIDERS_BY_NAME.set(def.name, def);
+
+  for (const s of def.shortcuts) {
+    PROVIDER_SHORTCUTS[s] = def.name;
+  }
+
+  for (const lp of def.legacyPrefixes) {
+    LEGACY_PREFIX_PATTERNS.push({
+      prefix: lp.prefix,
+      provider: def.name,
+      stripPrefix: lp.stripPrefix,
+    });
+  }
+
+  if (def.nativeModelPatterns) {
+    for (const np of def.nativeModelPatterns) {
+      NATIVE_MODEL_PATTERNS.push({ pattern: np.pattern, provider: def.name });
+    }
+  }
+
+  API_KEY_INFO[def.name] = {
+    envVar: def.apiKeyEnvVar,
+    description: def.apiKeyDescription,
+    url: def.apiKeyUrl,
+    aliases: def.apiKeyAliases,
+    oauthFallback: def.oauthFallback,
+  };
+
+  PROVIDER_DISPLAY_NAMES[def.name] = def.displayName;
+
+  if (def.isLocal) {
+    LOCAL_PROVIDERS.add(def.name);
+  }
+
+  if (def.isDirectApi) {
+    DIRECT_API_PROVIDERS.add(def.name);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// User-defined providers (loaded from ~/.claudish/config.json)
+// ---------------------------------------------------------------------------
+
+/** Shape of a user-defined provider in config.json */
+export interface UserProviderConfig {
+  name: string;
+  displayName?: string;
+  transport: TransportType;
+  baseUrl: string;
+  apiPath?: string;
+  apiKeyEnvVar?: string;
+  apiKeyDescription?: string;
+  apiKeyUrl?: string;
+  shortcuts?: string[];
+  shortestPrefix?: string;
+  legacyPrefixes?: Array<{ prefix: string; stripPrefix: boolean }>;
+  nativeModelPatterns?: string[];
+  isDirectApi?: boolean;
+  isLocal?: boolean;
+  description?: string;
+  headers?: Record<string, string>;
+}
+
+/**
+ * Load user-defined providers from ~/.claudish/config.json and register them.
+ */
+export function loadUserProviders(): void {
+  const configPath = join(homedir(), ".claudish", "config.json");
+  if (!existsSync(configPath)) return;
+
+  try {
+    const raw = readFileSync(configPath, "utf-8");
+    const config = JSON.parse(raw);
+    const providers: UserProviderConfig[] = config.providers;
+    if (!Array.isArray(providers)) return;
+
+    for (const p of providers) {
+      if (!p.name || !p.transport || !p.baseUrl) continue;
+      if (PROVIDERS_BY_NAME.has(p.name)) continue; // do not override builtins
+
+      const def: ProviderDefinition = {
+        name: p.name,
+        displayName: p.displayName || p.name,
+        transport: p.transport,
+        baseUrl: p.baseUrl,
+        apiPath: p.apiPath || "/v1/chat/completions",
+        apiKeyEnvVar: p.apiKeyEnvVar || "",
+        apiKeyDescription: p.apiKeyDescription || `${p.displayName || p.name} API Key`,
+        apiKeyUrl: p.apiKeyUrl || "",
+        shortcuts: p.shortcuts || [],
+        shortestPrefix: p.shortestPrefix || p.name,
+        legacyPrefixes: p.legacyPrefixes || [],
+        nativeModelPatterns: p.nativeModelPatterns
+          ? p.nativeModelPatterns.map((pat) => ({ pattern: new RegExp(pat, "i") }))
+          : undefined,
+        isDirectApi: p.isDirectApi,
+        isLocal: p.isLocal,
+        description: p.description,
+        headers: p.headers,
+      };
+
+      registerProvider(def);
+    }
+  } catch {
+    // Config parse error; silently skip user providers
+  }
+}
+
+// Load user providers at module init
+loadUserProviders();

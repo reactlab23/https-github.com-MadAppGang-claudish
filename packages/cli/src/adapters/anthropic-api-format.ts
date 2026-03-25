@@ -26,10 +26,6 @@ export class AnthropicAPIFormat extends BaseAPIFormat {
     };
   }
 
-  shouldHandle(modelId: string): boolean {
-    return false; // Not auto-selected; always explicitly passed
-  }
-
   getName(): string {
     return "AnthropicAPIFormat";
   }
@@ -112,6 +108,15 @@ export class AnthropicAPIFormat extends BaseAPIFormat {
 
   override getStreamFormat(): StreamFormat {
     return "anthropic-sse";
+  }
+
+  override parseResponse(data: any): { content: string; usage?: { input: number; output: number } } {
+    const blocks = data?.content ?? [];
+    const content = blocks.map((b: any) => b.text ?? "").join("");
+    const usage = data?.usage
+      ? { input: data.usage.input_tokens ?? 0, output: data.usage.output_tokens ?? 0 }
+      : undefined;
+    return { content, usage };
   }
 
   override getContextWindow(): number {

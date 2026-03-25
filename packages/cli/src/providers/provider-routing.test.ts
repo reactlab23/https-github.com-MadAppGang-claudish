@@ -9,10 +9,10 @@
 
 import { describe, test, expect } from "bun:test";
 import { parseModelSpec } from "./model-parser.js";
-import { BUILTIN_PROVIDERS, getShortcuts } from "./provider-definitions.js";
-import { DialectManager } from "../adapters/dialect-manager.js";
+import { BUILTIN_PROVIDERS, PROVIDER_SHORTCUTS } from "./provider-definitions.js";
+import { resolveModelDialect } from "../providers/provider-profiles.js";
 import { GrokModelDialect } from "../adapters/grok-model-dialect.js";
-import { GeminiAPIFormat } from "../adapters/gemini-api-format.js";
+import { GeminiModelDialect } from "../adapters/gemini-model-dialect.js";
 import { QwenModelDialect } from "../adapters/qwen-model-dialect.js";
 import { DeepSeekModelDialect } from "../adapters/deepseek-model-dialect.js";
 import { GLMModelDialect } from "../adapters/glm-model-dialect.js";
@@ -21,7 +21,8 @@ import { XiaomiModelDialect } from "../adapters/xiaomi-model-dialect.js";
 import { CodexAPIFormat } from "../adapters/codex-api-format.js";
 import { OpenAIAPIFormat } from "../adapters/openai-api-format.js";
 import { DefaultAPIFormat } from "../adapters/base-api-format.js";
-import { PROVIDER_PROFILES, createHandlerForProvider } from "./provider-profiles.js";
+import { createHandlerForProvider } from "./provider-profiles.js";
+import { getProviderByName } from "./provider-definitions.js";
 import { OpenAIProviderTransport } from "./transport/openai.js";
 
 // ---------------------------------------------------------------------------
@@ -29,7 +30,7 @@ import { OpenAIProviderTransport } from "./transport/openai.js";
 // ---------------------------------------------------------------------------
 
 describe("parseModelSpec — shortcut resolution", () => {
-  const shortcuts = getShortcuts();
+  const shortcuts = PROVIDER_SHORTCUTS;
 
   test("every shortcut in BUILTIN_PROVIDERS resolves to the correct provider", () => {
     for (const def of BUILTIN_PROVIDERS) {
@@ -161,127 +162,127 @@ describe("parseModelSpec — native model auto-detection", () => {
 // Section 2: Adapter selection
 // ---------------------------------------------------------------------------
 
-describe("DialectManager — correct dialect selection", () => {
+describe("resolveModelDialect — correct dialect selection", () => {
   test("grok-beta → GrokModelDialect", () => {
-    const adapter = new DialectManager("grok-beta").getAdapter();
+    const adapter = resolveModelDialect("grok-beta");
     expect(adapter).toBeInstanceOf(GrokModelDialect);
   });
 
   test("x-ai/grok-beta → GrokModelDialect", () => {
-    const adapter = new DialectManager("x-ai/grok-beta").getAdapter();
+    const adapter = resolveModelDialect("x-ai/grok-beta");
     expect(adapter).toBeInstanceOf(GrokModelDialect);
   });
 
-  test("gemini-2.0-flash → GeminiAPIFormat", () => {
-    const adapter = new DialectManager("gemini-2.0-flash").getAdapter();
-    expect(adapter).toBeInstanceOf(GeminiAPIFormat);
+  test("gemini-2.0-flash → GeminiModelDialect", () => {
+    const adapter = resolveModelDialect("gemini-2.0-flash");
+    expect(adapter).toBeInstanceOf(GeminiModelDialect);
   });
 
-  test("google/gemini-2.5-pro → GeminiAPIFormat", () => {
-    const adapter = new DialectManager("google/gemini-2.5-pro").getAdapter();
-    expect(adapter).toBeInstanceOf(GeminiAPIFormat);
+  test("google/gemini-2.5-pro → GeminiModelDialect", () => {
+    const adapter = resolveModelDialect("google/gemini-2.5-pro");
+    expect(adapter).toBeInstanceOf(GeminiModelDialect);
   });
 
   test("deepseek-r1 → DeepSeekModelDialect", () => {
-    const adapter = new DialectManager("deepseek-r1").getAdapter();
+    const adapter = resolveModelDialect("deepseek-r1");
     expect(adapter).toBeInstanceOf(DeepSeekModelDialect);
   });
 
   test("glm-5 → GLMModelDialect", () => {
-    const adapter = new DialectManager("glm-5").getAdapter();
+    const adapter = resolveModelDialect("glm-5");
     expect(adapter).toBeInstanceOf(GLMModelDialect);
   });
 
   test("zhipu/glm-4 → GLMModelDialect", () => {
-    const adapter = new DialectManager("zhipu/glm-4").getAdapter();
+    const adapter = resolveModelDialect("zhipu/glm-4");
     expect(adapter).toBeInstanceOf(GLMModelDialect);
   });
 
   test("minimax-m2.5 → MiniMaxModelDialect", () => {
-    const adapter = new DialectManager("minimax-m2.5").getAdapter();
+    const adapter = resolveModelDialect("minimax-m2.5");
     expect(adapter).toBeInstanceOf(MiniMaxModelDialect);
   });
 
   test("qwen3-coder → QwenModelDialect", () => {
-    const adapter = new DialectManager("qwen3-coder").getAdapter();
+    const adapter = resolveModelDialect("qwen3-coder");
     expect(adapter).toBeInstanceOf(QwenModelDialect);
   });
 
   test("xiaomi/mimo-vl-2b → XiaomiModelDialect", () => {
-    const adapter = new DialectManager("xiaomi/mimo-vl-2b").getAdapter();
+    const adapter = resolveModelDialect("xiaomi/mimo-vl-2b");
     expect(adapter).toBeInstanceOf(XiaomiModelDialect);
   });
 
-  test("codex-mini → CodexAPIFormat", () => {
-    const adapter = new DialectManager("codex-mini").getAdapter();
-    expect(adapter).toBeInstanceOf(CodexAPIFormat);
+  test("codex-mini → null (no dialect, wire format only)", () => {
+    const adapter = resolveModelDialect("codex-mini");
+    expect(adapter).toBeNull();
   });
 
-  test("gpt-4o → DefaultAPIFormat (GPT models use default OpenAI format)", () => {
-    const adapter = new DialectManager("gpt-4o").getAdapter();
-    expect(adapter).toBeInstanceOf(DefaultAPIFormat);
+  test("gpt-4o → null (no dialect quirks)", () => {
+    const adapter = resolveModelDialect("gpt-4o");
+    expect(adapter).toBeNull();
   });
 
-  test("o3-mini → OpenAIAPIFormat (o-series needs reasoning_effort mapping)", () => {
-    const adapter = new DialectManager("o3-mini").getAdapter();
-    expect(adapter).toBeInstanceOf(OpenAIAPIFormat);
+  test("o3-mini → null (no dialect quirks)", () => {
+    const adapter = resolveModelDialect("o3-mini");
+    expect(adapter).toBeNull();
   });
 
-  test("unknown-model → DefaultAPIFormat", () => {
-    const adapter = new DialectManager("unknown-model").getAdapter();
-    expect(adapter).toBeInstanceOf(DefaultAPIFormat);
+  test("unknown-model → null", () => {
+    const adapter = resolveModelDialect("unknown-model");
+    expect(adapter).toBeNull();
   });
 });
 
-describe("DialectManager — false positive prevention", () => {
+describe("resolveModelDialect — false positive prevention", () => {
   test("qwen-grok-hybrid → QwenModelDialect (NOT GrokModelDialect)", () => {
-    const adapter = new DialectManager("qwen-grok-hybrid").getAdapter();
+    const adapter = resolveModelDialect("qwen-grok-hybrid");
     expect(adapter).toBeInstanceOf(QwenModelDialect);
     expect(adapter).not.toBeInstanceOf(GrokModelDialect);
   });
 
   test("deepseek-glm-test → DeepSeekModelDialect (NOT GLMModelDialect)", () => {
-    const adapter = new DialectManager("deepseek-glm-test").getAdapter();
+    const adapter = resolveModelDialect("deepseek-glm-test");
     expect(adapter).toBeInstanceOf(DeepSeekModelDialect);
     expect(adapter).not.toBeInstanceOf(GLMModelDialect);
   });
 
-  test("my-grok-clone → DefaultAPIFormat (not GrokModelDialect — grok is mid-string)", () => {
-    const adapter = new DialectManager("my-grok-clone").getAdapter();
+  test("my-grok-clone → null (not GrokModelDialect — grok is mid-string)", () => {
+    const adapter = resolveModelDialect("my-grok-clone");
     expect(adapter).not.toBeInstanceOf(GrokModelDialect);
     // Should fall to default since none of the specific families match
-    expect(adapter).toBeInstanceOf(DefaultAPIFormat);
+    expect(adapter).toBeNull();
   });
 
-  test("my-minimax-clone → DefaultAPIFormat (not MiniMaxModelDialect)", () => {
-    const adapter = new DialectManager("my-minimax-clone").getAdapter();
+  test("my-minimax-clone → null (not MiniMaxModelDialect)", () => {
+    const adapter = resolveModelDialect("my-minimax-clone");
     expect(adapter).not.toBeInstanceOf(MiniMaxModelDialect);
-    expect(adapter).toBeInstanceOf(DefaultAPIFormat);
+    expect(adapter).toBeNull();
   });
 
-  test("test-deepseek-model → DefaultAPIFormat (not DeepSeekModelDialect — deepseek is mid-string)", () => {
-    const adapter = new DialectManager("test-deepseek-model").getAdapter();
+  test("test-deepseek-model → null (not DeepSeekModelDialect — deepseek is mid-string)", () => {
+    const adapter = resolveModelDialect("test-deepseek-model");
     expect(adapter).not.toBeInstanceOf(DeepSeekModelDialect);
-    expect(adapter).toBeInstanceOf(DefaultAPIFormat);
+    expect(adapter).toBeNull();
   });
 
   test("vendor/grok-beta uses GrokModelDialect (vendor prefix is fine)", () => {
-    const adapter = new DialectManager("vendor/grok-beta").getAdapter();
+    const adapter = resolveModelDialect("vendor/grok-beta");
     expect(adapter).toBeInstanceOf(GrokModelDialect);
   });
 
   test("vendor/deepseek-r1 uses DeepSeekModelDialect (vendor prefix)", () => {
-    const adapter = new DialectManager("vendor/deepseek-r1").getAdapter();
+    const adapter = resolveModelDialect("vendor/deepseek-r1");
     expect(adapter).toBeInstanceOf(DeepSeekModelDialect);
   });
 
   test("vendor/minimax-m2.5 uses MiniMaxModelDialect (vendor prefix)", () => {
-    const adapter = new DialectManager("vendor/minimax-m2.5").getAdapter();
+    const adapter = resolveModelDialect("vendor/minimax-m2.5");
     expect(adapter).toBeInstanceOf(MiniMaxModelDialect);
   });
 
   test("openrouter/x-ai/grok-beta uses GrokModelDialect (double vendor prefix)", () => {
-    const adapter = new DialectManager("openrouter/x-ai/grok-beta").getAdapter();
+    const adapter = resolveModelDialect("openrouter/x-ai/grok-beta");
     expect(adapter).toBeInstanceOf(GrokModelDialect);
   });
 });
@@ -290,34 +291,32 @@ describe("DialectManager — false positive prevention", () => {
 // Section 3: Provider profiles
 // ---------------------------------------------------------------------------
 
-describe("PROVIDER_PROFILES — coverage", () => {
-  test("every entry in PROVIDER_PROFILES has a matching BUILTIN_PROVIDER", () => {
-    for (const profileName of Object.keys(PROVIDER_PROFILES)) {
-      // Profile names match RemoteProvider.name which maps google→gemini
-      const builtinName = profileName === "gemini" ? "google" : profileName;
-      const def = BUILTIN_PROVIDERS.find((d) => d.name === builtinName || d.name === profileName);
-      expect(def).toBeDefined();
-    }
-  });
+describe("createHandlerForProvider — coverage", () => {
+  // Providers that are wired through createHandlerForProvider (ComposedHandler).
+  // Excludes: openrouter (dedicated handler), poe (dedicated handler),
+  // local providers (dedicated handler), qwen/native-anthropic (virtual, auto-routed).
+  const skipProviders = new Set([
+    "qwen",
+    "native-anthropic",
+    "poe",
+    "openrouter",
+    "xai", // auto-routed through OpenRouter
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "mlx",
+    "vertex", // requires VERTEX_PROJECT or VERTEX_API_KEY env
+    "litellm", // requires LITELLM_BASE_URL env
+  ]);
 
-  test("all remote BUILTIN_PROVIDERS have a profile (except openrouter, poe, qwen, native-anthropic)", () => {
-    // openrouter has its own dedicated handler (not ComposedHandler), poe has transport but no profile yet
-    const skipProviders = new Set([
-      "qwen",
-      "native-anthropic",
-      "poe",
-      "openrouter",
-      "xai", // auto-routed through OpenRouter
-      "ollama",
-      "lmstudio",
-      "vllm",
-      "mlx",
-    ]);
+  test("all remote BUILTIN_PROVIDERS create a handler via createHandlerForProvider", () => {
     for (const def of BUILTIN_PROVIDERS) {
       if (skipProviders.has(def.name)) continue;
-      const profileName = def.name === "google" ? "gemini" : def.name;
-      const profile = PROVIDER_PROFILES[profileName];
-      expect(profile).toBeDefined();
+      const handler = createHandlerForProvider(
+        def, "test-model", "test-key", "test-target", 4000,
+        { isInteractive: false, invocationMode: "explicit-model" },
+      );
+      expect(handler).not.toBeNull();
     }
   });
 });
@@ -405,22 +404,15 @@ describe("matchesModelFamily", () => {
 // ---------------------------------------------------------------------------
 
 describe("OpenCode Zen — model routing", () => {
+  const zenDef = getProviderByName("opencode-zen")!;
   const zenBaseProvider = {
     name: "opencode-zen" as const,
     baseUrl: "https://opencode.ai/zen",
     apiPath: "/v1/chat/completions",
     apiKeyEnvVar: "OPENCODE_API_KEY",
-    prefixes: [],
+    prefixes: [] as string[],
     headers: undefined,
     authScheme: undefined,
-  };
-
-  const sharedCtx = {
-    provider: zenBaseProvider,
-    apiKey: "test-key",
-    targetModel: "placeholder",
-    port: 4000,
-    sharedOpts: { isInteractive: false as const, invocationMode: "explicit-model" as const },
   };
 
   test("GPT model routes to Responses API endpoint (/v1/responses)", () => {
@@ -436,20 +428,26 @@ describe("OpenCode Zen — model routing", () => {
   });
 
   test("GPT model createHandler returns non-null", () => {
-    const profile = PROVIDER_PROFILES["opencode-zen"];
-    const handler = profile.createHandler({ ...sharedCtx, modelName: "gpt-4o" });
+    const handler = createHandlerForProvider(
+      zenDef, "gpt-4o", "test-key", "placeholder", 4000,
+      { isInteractive: false, invocationMode: "explicit-model" },
+    );
     expect(handler).not.toBeNull();
   });
 
   test("MiniMax model createHandler returns non-null", () => {
-    const profile = PROVIDER_PROFILES["opencode-zen"];
-    const handler = profile.createHandler({ ...sharedCtx, modelName: "minimax-m2.5" });
+    const handler = createHandlerForProvider(
+      zenDef, "minimax-m2.5", "test-key", "placeholder", 4000,
+      { isInteractive: false, invocationMode: "explicit-model" },
+    );
     expect(handler).not.toBeNull();
   });
 
   test("GLM model createHandler returns non-null (default OpenAI path)", () => {
-    const profile = PROVIDER_PROFILES["opencode-zen"];
-    const handler = profile.createHandler({ ...sharedCtx, modelName: "glm-5" });
+    const handler = createHandlerForProvider(
+      zenDef, "glm-5", "test-key", "placeholder", 4000,
+      { isInteractive: false, invocationMode: "explicit-model" },
+    );
     expect(handler).not.toBeNull();
   });
 

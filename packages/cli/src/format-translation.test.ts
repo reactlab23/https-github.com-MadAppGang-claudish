@@ -582,15 +582,15 @@ describe("Model Adapter Quirks", () => {
     expect(request.thinking).toBeUndefined();
   });
 
-  test("AdapterManager selects correct adapter for model IDs", async () => {
-    const { DialectManager } = await import("./adapters/dialect-manager.js");
+  test("resolveModelDialect selects correct adapter for model IDs", async () => {
+    const { resolveModelDialect } = await import("./providers/provider-profiles.js");
 
-    expect(new DialectManager("glm-5").getAdapter().getName()).toBe("GLMModelDialect");
-    expect(new DialectManager("grok-3").getAdapter().getName()).toBe("GrokModelDialect");
-    expect(new DialectManager("minimax-m2.5").getAdapter().getName()).toBe("MiniMaxModelDialect");
-    expect(new DialectManager("qwen3.5-plus").getAdapter().getName()).toBe("QwenModelDialect");
-    expect(new DialectManager("deepseek-r1").getAdapter().getName()).toBe("DeepSeekModelDialect");
-    expect(new DialectManager("unknown-model").getAdapter().getName()).toBe("DefaultAPIFormat");
+    expect(resolveModelDialect("glm-5").getName()).toBe("GLMModelDialect");
+    expect(resolveModelDialect("grok-3").getName()).toBe("GrokModelDialect");
+    expect(resolveModelDialect("minimax-m2.5").getName()).toBe("MiniMaxModelDialect");
+    expect(resolveModelDialect("qwen3.5-plus").getName()).toBe("QwenModelDialect");
+    expect(resolveModelDialect("deepseek-r1").getName()).toBe("DeepSeekModelDialect");
+    expect(resolveModelDialect("unknown-model")).toBeNull();
   });
 });
 
@@ -627,25 +627,13 @@ describe("APIFormat: getStreamFormat()", () => {
     expect(new CodexAPIFormat("codex-mini").getStreamFormat()).toBe("openai-responses-sse");
   });
 
-  test("GLMModelDialect inherits openai-sse (uses OpenAI-compat API)", async () => {
+  test("GLMModelDialect returns undefined (dialect has no stream format opinion)", async () => {
     const { GLMModelDialect } = await import("./adapters/glm-model-dialect.js");
-    expect(new GLMModelDialect("glm-5").getStreamFormat()).toBe("openai-sse");
+    expect(new GLMModelDialect("glm-5").getStreamFormat()).toBeUndefined();
   });
 });
 
 describe("CodexAdapter", () => {
-  test("shouldHandle returns true for codex models", async () => {
-    const { CodexAPIFormat } = await import("./adapters/codex-api-format.js");
-    expect(new CodexAPIFormat("codex-mini").shouldHandle("codex-mini")).toBe(true);
-    expect(new CodexAPIFormat("codex-mini").shouldHandle("codex-davinci-002")).toBe(true);
-  });
-
-  test("shouldHandle returns false for non-codex models", async () => {
-    const { CodexAPIFormat } = await import("./adapters/codex-api-format.js");
-    expect(new CodexAPIFormat("gpt-5.4").shouldHandle("gpt-5.4")).toBe(false);
-    expect(new CodexAPIFormat("o3").shouldHandle("o3")).toBe(false);
-  });
-
   test("getStreamFormat returns openai-responses-sse", async () => {
     const { CodexAPIFormat } = await import("./adapters/codex-api-format.js");
     expect(new CodexAPIFormat("codex-mini").getStreamFormat()).toBe("openai-responses-sse");
@@ -656,9 +644,9 @@ describe("CodexAdapter", () => {
     expect(new CodexAPIFormat("codex-mini").getName()).toBe("CodexAPIFormat");
   });
 
-  test("AdapterManager selects CodexAPIFormat for codex-mini", async () => {
-    const { DialectManager } = await import("./adapters/dialect-manager.js");
-    expect(new DialectManager("codex-mini").getAdapter().getName()).toBe("CodexAPIFormat");
+  test("codex-mini has no dialect (wire format only)", async () => {
+    const { resolveModelDialect } = await import("./providers/provider-profiles.js");
+    expect(resolveModelDialect("codex-mini")).toBeNull();
   });
 });
 
@@ -669,45 +657,33 @@ describe("ModelDialect interface compliance", () => {
     expect(typeof t.getContextWindow()).toBe("number");
     expect(typeof t.supportsVision()).toBe("boolean");
     expect(typeof t.prepareRequest).toBe("function");
-    expect(typeof t.shouldHandle).toBe("function");
     expect(typeof t.getName).toBe("function");
   });
 });
 
 // ─── ProviderProfile Table Tests ─────────────────────────────────────────────
 
-describe("ProviderProfile table completeness", () => {
-  test("all expected providers are registered", async () => {
-    const { PROVIDER_PROFILES } = await import("./providers/provider-profiles.js");
+describe("Provider coverage completeness", () => {
+  test("all expected providers create handlers via createHandlerForProvider", async () => {
+    const { createHandlerForProvider } = await import("./providers/provider-profiles.js");
+    const { getProviderByName } = await import("./providers/provider-definitions.js");
 
+    // Providers wired through createHandlerForProvider (excludes vertex which needs env config)
     const expectedProviders = [
-      "gemini",
-      "gemini-codeassist",
-      "openai",
-      "minimax",
-      "minimax-coding",
-      "kimi",
-      "kimi-coding",
-      "zai",
-      "glm",
-      "glm-coding",
-      "opencode-zen",
-      "opencode-zen-go",
+      "google", "gemini-codeassist", "openai",
+      "minimax", "minimax-coding", "kimi", "kimi-coding", "zai",
+      "glm", "glm-coding", "opencode-zen", "opencode-zen-go",
       "ollamacloud",
-      "litellm",
-      "vertex",
     ];
 
-    for (const provider of expectedProviders) {
-      expect(PROVIDER_PROFILES).toHaveProperty(provider);
-    }
-  });
-
-  test("each profile has a createHandler function", async () => {
-    const { PROVIDER_PROFILES } = await import("./providers/provider-profiles.js");
-
-    for (const [name, profile] of Object.entries(PROVIDER_PROFILES)) {
-      expect(typeof profile.createHandler).toBe("function");
+    for (const name of expectedProviders) {
+      const def = getProviderByName(name);
+      expect(def).toBeDefined();
+      const handler = createHandlerForProvider(
+        def!, "test-model", "test-key", "test-target", 4000,
+        { isInteractive: false, invocationMode: "explicit-model" as const },
+      );
+      expect(handler).not.toBeNull();
     }
   });
 });
