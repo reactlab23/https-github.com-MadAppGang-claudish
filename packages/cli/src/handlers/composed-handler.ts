@@ -20,10 +20,9 @@ import type { Context } from "hono";
 import type { ModelHandler } from "./types.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import type { BaseAPIFormat } from "../adapters/base-api-format.js";
-// Alias for readability within this file
-type BaseModelAdapter = BaseAPIFormat;
-import { DialectManager } from "../adapters/dialect-manager.js";
-import { MiddlewareManager, GeminiThoughtSignatureMiddleware } from "../middleware/index.js";
+import type { BaseModelDialect } from "../adapters/base-model-dialect.js";
+import { resolveModelDialect } from "../providers/provider-profiles.js";
+import { MiddlewareManager } from "../middleware/index.js";
 import { TokenTracker } from "./shared/token-tracker.js";
 import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
@@ -51,15 +50,17 @@ function extractAuthHeaders(c: Context): VisionProxyAuthHeaders {
 
 export interface ComposedHandlerOptions {
   /** Override format selection — use this specific APIFormat instance */
-  adapter?: BaseAPIFormat;
+  formatAdapter?: BaseAPIFormat;
+  /** Model dialect (GLM, Grok, etc.) — resolved by the provider registry */
+  modelDialect?: BaseModelDialect | null;
+  /** Middleware instances — resolved by the provider registry */
+  middlewares?: import("../middleware/types.js").ModelMiddleware[];
   /** Tool schemas for validation (enables buffered tool call validation) */
   toolSchemas?: any[];
-  /** Token tracking strategy */
+  /** Token tracking strategy override (transport provides default via tokenStrategy) */
   tokenStrategy?: "standard" | "accumulate-both" | "delta-aware" | "actual-cost" | "local";
   /** Summarize tool descriptions (for models with small context) */
   summarizeTools?: boolean;
-  /** Whether the Gemini SSE stream wraps chunks in {response: {...}} (CodeAssist) */
-  unwrapGeminiResponse?: boolean;
   /** Whether the current session is interactive (gates consent prompt). */
   isInteractive?: boolean;
   /** How this handler was invoked (for stats). */
@@ -68,10 +69,9 @@ export interface ComposedHandlerOptions {
 
 export class ComposedHandler implements ModelHandler {
   private provider: ProviderTransport;
-  private adapterManager: DialectManager;
-  private explicitAdapter?: BaseModelAdapter;
+  private formatAdapter?: BaseAPIFormat;
   /** Model-specific adapter (GLM, Grok, etc.) — handles model quirks independent of provider */
-  private modelAdapter?: BaseModelAdapter;
+  private modelAdapter?: BaseModelDialect;
   private middlewareManager: MiddlewareManager;
   private tokenTracker: TokenTracker;
   private targetModel: string;
@@ -90,23 +90,19 @@ export class ComposedHandler implements ModelHandler {
     this.provider = provider;
     this.targetModel = targetModel;
     this.options = options;
-    this.explicitAdapter = options.adapter;
+    this.formatAdapter = options.formatAdapter;
     this.isInteractive = options.isInteractive ?? false;
 
-    // Initialize dialect manager for automatic dialect/format selection
-    this.adapterManager = new DialectManager(targetModel);
-
-    // Always resolve model-specific adapter (GLM, Grok, DeepSeek, etc.)
-    // This handles model quirks independent of provider transport (LiteLLM, OpenRouter, etc.)
-    const resolvedModelAdapter = this.adapterManager.getAdapter();
-    if (resolvedModelAdapter.getName() !== "DefaultAPIFormat") {
-      this.modelAdapter = resolvedModelAdapter;
+    // Model dialect (GLM, Grok, DeepSeek, etc.) — passed from resolver or resolved here as fallback
+    const dialect = options.modelDialect !== undefined ? options.modelDialect : resolveModelDialect(targetModel);
+    if (dialect) {
+      this.modelAdapter = dialect;
     }
 
-    // Initialize middleware (only register model-specific middleware when applicable)
+    // Initialize middleware — resolved by the provider registry
     this.middlewareManager = new MiddlewareManager();
-    if (targetModel.includes("gemini") || targetModel.includes("google/")) {
-      this.middlewareManager.register(new GeminiThoughtSignatureMiddleware());
+    if (options.middlewares) {
+      for (const mw of options.middlewares) this.middlewareManager.register(mw);
     }
     this.middlewareManager
       .initialize()
@@ -121,9 +117,15 @@ export class ComposedHandler implements ModelHandler {
     });
   }
 
+  /** Token strategy: options override, then transport, then default */
+  private getTokenStrategy() {
+    return this.options.tokenStrategy ?? this.provider.tokenStrategy ?? "standard";
+  }
+
   /** Provider adapter — handles transport format (messages, tools, payload) */
-  private getAdapter(): BaseModelAdapter {
-    return this.explicitAdapter || this.adapterManager.getAdapter();
+  private getAdapter(): BaseAPIFormat {
+    if (!this.formatAdapter) throw new Error("No format adapter set");
+    return this.formatAdapter;
   }
 
   /** Model context window — model adapter wins over provider adapter */
@@ -291,6 +293,15 @@ export class ComposedHandler implements ModelHandler {
     // Model adapter may also need to post-process (e.g., strip unsupported thinking params)
     if (this.modelAdapter && this.modelAdapter !== adapter) {
       this.modelAdapter.prepareRequest(requestPayload, claudeRequest);
+      // If the model dialect specifies a stricter tool name limit than the format adapter,
+      // apply truncation through the format adapter so the mapping is centralized.
+      const dialectLimit = this.modelAdapter.getToolNameLimit();
+      if (dialectLimit !== null) {
+        adapter.truncateToolNames(requestPayload, dialectLimit);
+        if (requestPayload.messages) {
+          adapter.truncateToolNamesInMessages(requestPayload.messages, dialectLimit);
+        }
+      }
     }
     const toolNameMap = adapter.getToolNameMap();
 
@@ -392,7 +403,7 @@ export class ComposedHandler implements ModelHandler {
             http_status: 0,
             error_class,
             error_code,
-            token_strategy: this.options.tokenStrategy ?? "standard",
+            token_strategy: this.getTokenStrategy(),
             adapter_name: this.getActiveAdapterName(),
             middleware_names: this.middlewareManager.getActiveNames(this.targetModel),
             fallback_used: fallbackMeta !== undefined,
@@ -459,7 +470,7 @@ export class ComposedHandler implements ModelHandler {
                 http_status: retryResp.status,
                 error_class,
                 error_code,
-                token_strategy: this.options.tokenStrategy ?? "standard",
+                token_strategy: this.getTokenStrategy(),
                 adapter_name: this.getActiveAdapterName(),
                 middleware_names: this.middlewareManager.getActiveNames(this.targetModel),
                 fallback_used: fallbackMeta !== undefined,
@@ -500,7 +511,7 @@ export class ComposedHandler implements ModelHandler {
               http_status: 401,
               error_class,
               error_code,
-              token_strategy: this.options.tokenStrategy ?? "standard",
+              token_strategy: this.getTokenStrategy(),
               adapter_name: this.getActiveAdapterName(),
               middleware_names: this.middlewareManager.getActiveNames(this.targetModel),
               fallback_used: fallbackMeta !== undefined,
@@ -562,7 +573,7 @@ export class ComposedHandler implements ModelHandler {
             http_status: response.status,
             error_class,
             error_code,
-            token_strategy: this.options.tokenStrategy ?? "standard",
+            token_strategy: this.getTokenStrategy(),
             adapter_name: this.getActiveAdapterName(),
             middleware_names: this.middlewareManager.getActiveNames(this.targetModel),
             fallback_used: fallbackMeta !== undefined,
@@ -612,7 +623,7 @@ export class ComposedHandler implements ModelHandler {
           output_tokens: this.tokenTracker.getOutputTokens(),
           estimated_cost: this.tokenTracker.getTotalCost(),
           is_free_model: isFreeModel,
-          token_strategy: this.options.tokenStrategy ?? "standard",
+          token_strategy: this.getTokenStrategy(),
           adapter_name: this.getActiveAdapterName(),
           middleware_names: this.middlewareManager.getActiveNames(this.targetModel),
           fallback_used: fallbackMeta !== undefined,
@@ -631,13 +642,13 @@ export class ComposedHandler implements ModelHandler {
   private handleStream(
     c: Context,
     response: Response,
-    adapter: BaseModelAdapter,
+    adapter: BaseAPIFormat,
     claudeRequest: any,
     toolNameMap?: Map<string, string>,
     onComplete?: () => void
   ): Response {
     const onTokenUpdate = (input: number, output: number) => {
-      const strategy = this.options.tokenStrategy || "standard";
+      const strategy = this.getTokenStrategy();
       switch (strategy) {
         case "accumulate-both":
           this.tokenTracker.accumulateBoth(input, output);
@@ -684,7 +695,8 @@ export class ComposedHandler implements ModelHandler {
           this.middlewareManager,
           onTokenUpdate,
           claudeRequest.tools,
-          toolNameMap
+          toolNameMap,
+          this.modelAdapter,
         );
 
       case "openai-responses-sse":
@@ -710,10 +722,11 @@ export class ComposedHandler implements ModelHandler {
         return createGeminiSseStream(c, response, {
           modelName: this.targetModel,
           adapter,
+          modelDialect: this.modelAdapter,
           middlewareManager: this.middlewareManager,
           onTokenUpdate,
           onToolCall,
-          unwrapResponse: this.options.unwrapGeminiResponse,
+          unwrapResponse: this.provider.unwrapResponse,
         });
       }
 

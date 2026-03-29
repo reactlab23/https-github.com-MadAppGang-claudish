@@ -10,11 +10,12 @@
  * This dialect translates that to Claude Code's expected tool_calls format.
  */
 
-import { BaseAPIFormat, AdapterResult, ToolCall, matchesModelFamily } from "./base-api-format.js";
+import { BaseModelDialect } from "./base-model-dialect.js";
+import type { AdapterResult, ToolCall } from "./base-api-format.js";
 import { log } from "../logger.js";
 import { lookupModel } from "./model-catalog.js";
 
-export class GrokModelDialect extends BaseAPIFormat {
+export class GrokModelDialect extends BaseModelDialect {
   private xmlBuffer: string = "";
 
   processTextContent(textContent: string, accumulatedText: string): AdapterResult {
@@ -83,6 +84,16 @@ export class GrokModelDialect extends BaseAPIFormat {
   override prepareRequest(request: any, originalRequest: any): any {
     const modelId = this.modelId || "";
 
+    // Inject tool format instruction to prevent XML function calls
+    if (request.messages && Array.isArray(request.messages)) {
+      const msg = "IMPORTANT: When calling tools, you MUST use the OpenAI tool_calls format with JSON. NEVER use XML format like <xai:function_call>.";
+      if (request.messages.length > 0 && request.messages[0].role === "system") {
+        request.messages[0].content += "\n\n" + msg;
+      } else {
+        request.messages.unshift({ role: "system", content: msg });
+      }
+    }
+
     if (originalRequest.thinking) {
       // Only Grok 3 Mini supports reasoning_effort
       const supportsReasoningEffort = modelId.includes("mini");
@@ -131,16 +142,16 @@ export class GrokModelDialect extends BaseAPIFormat {
     return params;
   }
 
-  shouldHandle(modelId: string): boolean {
-    return matchesModelFamily(modelId, "grok") || modelId.toLowerCase().includes("x-ai/");
-  }
-
   getName(): string {
     return "GrokModelDialect";
   }
 
   override getContextWindow(): number {
     return lookupModel(this.modelId)?.contextWindow ?? 131_072;
+  }
+
+  override supportsVision(): boolean {
+    return lookupModel(this.modelId)?.supportsVision ?? false;
   }
 
   /**

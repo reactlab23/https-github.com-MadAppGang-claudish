@@ -6,28 +6,34 @@
  * - Project ID via setupGeminiUser()
  * - Fixed endpoint: cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse
  * - Wraps payload in CodeAssist envelope: {model, project, user_prompt_id, request: <payload>}
- * - GeminiRequestQueue for rate limiting
+ * - Rate limiting via onResponse override (parses quotaResetDelay from 429)
  * - gemini-sse stream format (with response wrapper)
  */
 
 import { randomUUID } from "node:crypto";
-import type { ProviderTransport, StreamFormat } from "./types.js";
-import { GeminiRequestQueue } from "../../handlers/shared/gemini-queue.js";
+import type { StreamFormat } from "./types.js";
+import { OAuthTransport } from "./base.js";
+import type { QueueState } from "../../handlers/shared/request-queue.js";
 import { log } from "../../logger.js";
 
 const CODE_ASSIST_ENDPOINT =
   "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse";
 
-export class GeminiCodeAssistProviderTransport implements ProviderTransport {
+export class GeminiCodeAssistProviderTransport extends OAuthTransport {
   readonly name = "gemini-codeassist";
   readonly displayName = "Gemini Free";
   readonly streamFormat: StreamFormat = "gemini-sse";
+  readonly tokenStrategy = "standard" as const;
+  readonly unwrapResponse = true;
 
   private modelName: string;
-  private accessToken: string | null = null;
   private projectId: string | null = null;
 
   constructor(modelName: string) {
+    super("gemini-codeassist", {
+      baseDelayMs: 1000,
+      maxDelayMs: 10000,
+    });
     this.modelName = modelName;
   }
 
@@ -35,10 +41,24 @@ export class GeminiCodeAssistProviderTransport implements ProviderTransport {
     return CODE_ASSIST_ENDPOINT;
   }
 
-  async getHeaders(): Promise<Record<string, string>> {
-    return {
-      Authorization: `Bearer ${this.accessToken}`,
-    };
+  protected override onResponse(response: Response, state: QueueState): boolean {
+    if (response.status !== 429) return false;
+    try {
+      response.clone().text().then(text => {
+        const data = JSON.parse(text);
+        const detail = data?.error?.details?.find((d: any) => d.quotaResetDelay);
+        if (detail?.quotaResetDelay) {
+          const match = detail.quotaResetDelay.match(/(\d+(?:\.\d+)?)/);
+          if (match) {
+            state.currentDelayMs = Math.min(
+              Math.max(Math.ceil(parseFloat(match[1]) * 1000), state.baseDelayMs),
+              state.maxDelayMs,
+            );
+          }
+        }
+      }).catch(() => {});
+    } catch {}
+    return true;
   }
 
   /**
@@ -65,14 +85,6 @@ export class GeminiCodeAssistProviderTransport implements ProviderTransport {
       user_prompt_id: randomUUID(),
       request: payload,
     };
-  }
-
-  /**
-   * Rate-limited request via GeminiRequestQueue singleton.
-   */
-  async enqueueRequest(fetchFn: () => Promise<Response>): Promise<Response> {
-    const queue = GeminiRequestQueue.getInstance();
-    return queue.enqueue(fetchFn);
   }
 }
 

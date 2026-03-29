@@ -28,7 +28,6 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { resolveProvider, parseUrlModel } from "./provider-registry.js";
-import { resolveRemoteProvider } from "./remote-provider-registry.js";
 import { autoRoute, getAutoRouteHint } from "./auto-route.js";
 import {
   parseModelSpec,
@@ -40,6 +39,8 @@ import {
 import {
   getApiKeyInfo as getApiKeyInfoFromDefs,
   getDisplayName as getDisplayNameFromDefs,
+  getProviderByName,
+  getProviderDefinitionByRemoteName,
 } from "./provider-definitions.js";
 
 /**
@@ -84,6 +85,10 @@ export interface ProviderResolution {
   wasAutoRouted?: boolean;
   /** Human-readable auto-routing decision message */
   autoRouteMessage?: string;
+  /** The resolved ProviderDefinition (for direct handoff to createHandlerForProvider) */
+  def?: import("./provider-definitions.js").ProviderDefinition;
+  /** The resolved API key value (for direct handoff to createHandlerForProvider) */
+  apiKey?: string;
 }
 
 /**
@@ -295,6 +300,7 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
   // 4. Check for explicit OpenRouter routing
   if (parsed.provider === "openrouter") {
     const info = API_KEY_INFO.openrouter;
+    const orDef = getProviderByName("openrouter");
     return addCommonFields({
       category: "openrouter",
       providerName: "OpenRouter",
@@ -304,6 +310,8 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
       apiKeyAvailable: isApiKeyAvailable(info),
       apiKeyDescription: info.description,
       apiKeyUrl: info.url,
+      def: orDef,
+      apiKey: info.envVar ? (process.env[info.envVar] || "") : "",
     });
   }
 
@@ -315,6 +323,7 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
     if (autoResult) {
       if (autoResult.provider === "litellm") {
         const info = API_KEY_INFO.litellm;
+        const llDef = getProviderByName("litellm");
         return addCommonFields({
           category: "direct-api",
           providerName: "LiteLLM",
@@ -326,11 +335,14 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
           apiKeyUrl: info.url,
           wasAutoRouted: true,
           autoRouteMessage: autoResult.displayMessage,
+          def: llDef,
+          apiKey: info.envVar ? (process.env[info.envVar] || "") : "",
         });
       }
 
       if (autoResult.provider === "openrouter") {
         const info = API_KEY_INFO.openrouter;
+        const orDef = getProviderByName("openrouter");
         return addCommonFields({
           category: "openrouter",
           providerName: "OpenRouter",
@@ -342,6 +354,8 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
           apiKeyUrl: info.url,
           wasAutoRouted: true,
           autoRouteMessage: autoResult.displayMessage,
+          def: orDef,
+          apiKey: info.envVar ? (process.env[info.envVar] || "") : "",
         });
       }
 
@@ -350,29 +364,42 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
     }
   }
 
-  // 6. Try to resolve as direct API provider
-  const remoteResolved = resolveRemoteProvider(modelId);
-  if (remoteResolved) {
-    const provider = remoteResolved.provider;
-
+  // 6. Try to resolve as direct API provider using the parsed provider name
+  // Handle google -> gemini naming difference used by RemoteProvider
+  const remoteName = parsed.provider === "google" ? "gemini" : parsed.provider;
+  const remoteDef = getProviderByName(parsed.provider) || getProviderDefinitionByRemoteName(remoteName);
+  if (remoteDef && !remoteDef.isLocal && remoteDef.baseUrl !== "" && remoteDef.name !== "qwen" && remoteDef.name !== "native-anthropic") {
     // Provider-specific prefix found - check if provider's API key is available
-    const info = API_KEY_INFO[provider.name] || {
-      envVar: provider.apiKeyEnvVar,
-      description: `${provider.name} API Key`,
+    const info = API_KEY_INFO[remoteName] || {
+      envVar: remoteDef.apiKeyEnvVar,
+      description: `${remoteName} API Key`,
       url: "",
     };
 
     const providerDisplayName =
-      PROVIDER_DISPLAY_NAMES[provider.name] ||
-      provider.name.charAt(0).toUpperCase() + provider.name.slice(1);
+      PROVIDER_DISPLAY_NAMES[remoteName] ||
+      remoteName.charAt(0).toUpperCase() + remoteName.slice(1);
 
     const wasAutoRouted = !parsed.isExplicitProvider;
 
-    // Return direct-api resolution — report missing key instead of silent fallback
+    // Resolve the actual API key value for direct handoff
+    let resolvedApiKey = "";
+    if (info.envVar && process.env[info.envVar]) {
+      resolvedApiKey = process.env[info.envVar]!;
+    } else if (info.aliases) {
+      for (const alias of info.aliases) {
+        if (process.env[alias]) {
+          resolvedApiKey = process.env[alias]!;
+          break;
+        }
+      }
+    }
+
+    // Return direct-api resolution with parsed model name (prefix already stripped by parser)
     return addCommonFields({
       category: "direct-api",
       providerName: providerDisplayName,
-      modelName: remoteResolved.modelName,
+      modelName: parsed.model,
       fullModelId: modelId,
       requiredApiKeyEnvVar: info.envVar || null,
       apiKeyAvailable: isApiKeyAvailable(info),
@@ -382,6 +409,8 @@ export function resolveModelProvider(modelId: string | undefined): ProviderResol
       autoRouteMessage: wasAutoRouted
         ? (pendingAutoRouteMessage ?? `Auto-routed: ${parsed.model} -> ${providerDisplayName}`)
         : undefined,
+      def: remoteDef,
+      apiKey: resolvedApiKey,
     });
   }
 
