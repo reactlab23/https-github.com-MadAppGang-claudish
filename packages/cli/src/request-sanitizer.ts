@@ -1,26 +1,41 @@
 const ANTHROPIC_BILLING_HEADER = "x-anthropic-billing-header";
 
+type RequestWithSystem = {
+  system?: unknown;
+};
+
+type TextBlock = {
+  type: "text";
+  text: string;
+};
+
 export function stripVolatileCacheBusters<T>(value: T): T {
-  return sanitizeValue(value) as T;
+  if (!value || typeof value !== "object") return value;
+
+  const request = value as RequestWithSystem;
+  if (!Array.isArray(request.system)) return value;
+
+  let changed = false;
+  const system = request.system.map((block) => {
+    if (!isTextBlock(block)) return block;
+    const sanitizedText = sanitizeString(block.text);
+    if (sanitizedText === block.text) return block;
+    changed = true;
+    return { ...block, text: sanitizedText };
+  });
+
+  if (!changed) return value;
+  return { ...(value as Record<string, unknown>), system } as T;
 }
 
-function sanitizeValue(value: unknown): unknown {
-  if (typeof value === "string") return sanitizeString(value);
-  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item));
-  if (value && typeof value === "object") {
-    const result: Record<string, unknown> = {};
-    for (const [key, nestedValue] of Object.entries(value)) {
-      result[key] = sanitizeValue(nestedValue);
-    }
-    return result;
-  }
-  return value;
+function isTextBlock(value: unknown): value is TextBlock {
+  return !!value && typeof value === "object" && (value as TextBlock).type === "text" && typeof (value as TextBlock).text === "string";
 }
 
 function sanitizeString(value: string): string {
   if (!value.toLowerCase().includes(ANTHROPIC_BILLING_HEADER)) return value;
 
-  const hadTrailingSemicolon = value.trimEnd().endsWith(";");
+  const hadTrailingSemicolon = value.trimEnd().endsWith("; ");
   const parts = value
     .split("; ")
     .map((part) => part.trim())
