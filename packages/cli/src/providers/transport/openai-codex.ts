@@ -11,13 +11,50 @@
  * The OAuth token only works with ChatGPT's internal API.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { normalizeCodexModel } from "../../adapters/codex-api-format.js";
+import { CodexOAuth } from "../../auth/codex-oauth.js";
+import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { log } from "../../logger.js";
 import { OpenAIProviderTransport } from "./openai.js";
-import { CodexOAuth } from "../../auth/codex-oauth.js";
-import { normalizeCodexModel } from "../../adapters/codex-api-format.js";
+
+type CodexResponsesPayload = Record<string, unknown> & {
+  model?: string;
+  prompt_cache_key?: string;
+};
+
+const CODEX_CACHE_COMPAT_USER_AGENT =
+  "codex_exec/0.120.0 (Ubuntu 22.4.0; x86_64) gnome-terminal (codex_exec; 0.120.0)";
+
+export function buildCodexCacheCompatHeaders(
+  promptCacheKey: string,
+  turnId: string
+): Record<string, string> {
+  const sessionToken = String(promptCacheKey || "").trim();
+  const metadata = {
+    session_id: sessionToken,
+    turn_id: String(turnId || "").trim() || `${sessionToken}_turn`,
+    sandbox: "none",
+  };
+
+  return {
+    "User-Agent": CODEX_CACHE_COMPAT_USER_AGENT,
+    originator: "codex_exec",
+    session_id: sessionToken,
+    "x-client-request-id": sessionToken,
+    "x-codex-window-id": `${sessionToken}:0`,
+    "x-codex-turn-metadata": JSON.stringify(metadata),
+  };
+}
+
+function buildStablePromptCacheKey(baseUrl: string, modelName: string): string {
+  const source = [baseUrl, normalizeCodexModel(modelName), process.cwd()].join("\n");
+  const digest = createHash("sha256").update(source).digest("hex").slice(0, 32);
+  return `claudish_codex_${digest}`;
+}
 
 function buildOAuthHeaders(token: string, accountId?: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -39,11 +76,20 @@ function buildOAuthHeaders(token: string, accountId?: string): Record<string, st
 const CHATGPT_API_URL = "https://chatgpt.com/backend-api/codex";
 
 export class OpenAICodexTransport extends OpenAIProviderTransport {
+  private promptCacheKey: string;
+  private turnCounter = 0;
+
+  constructor(provider: RemoteProvider, modelName: string, apiKey: string) {
+    super(provider, modelName, apiKey);
+    this.promptCacheKey = buildStablePromptCacheKey(provider.baseUrl, modelName);
+  }
+
   override async getHeaders(): Promise<Record<string, string>> {
     const oauthHeaders = await this.tryOAuthHeaders();
-    if (oauthHeaders) return oauthHeaders;
+    const cacheHeaders = buildCodexCacheCompatHeaders(this.promptCacheKey, this.nextTurnId());
+    if (oauthHeaders) return { ...oauthHeaders, ...cacheHeaders };
     // Fall back to API key auth
-    return super.getHeaders();
+    return { ...(await super.getHeaders()), ...cacheHeaders };
   }
 
   /**
@@ -104,22 +150,29 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
    * The ChatGPT backend doesn't recognize OpenAI model names like "gpt-4.5" -
    * it only knows ChatGPT-specific model names like "gpt-5.1", "gpt-5.2-codex", etc.
    */
-  transformPayload(payload: any): any {
+  transformPayload(payload: CodexResponsesPayload): CodexResponsesPayload {
     log(`[OpenAI Codex] transformPayload called - payload.model: "${payload?.model}"`);
+    let transformedPayload = payload;
     if (payload?.model) {
       const normalized = normalizeCodexModel(payload.model);
       if (normalized !== payload.model) {
         log(`[OpenAI Codex] Normalized model: ${payload.model} → ${normalized}`);
-        payload = { ...payload, model: normalized };
+        transformedPayload = { ...payload, model: normalized };
       }
     }
     // Add Codex-specific fields that the opencode reference implementation uses
     // store: false = stateless operation (required by ChatGPT backend for Codex)
     // include: reasoning.encrypted_content = for reasoning continuity across turns
     return {
-      ...payload,
+      ...transformedPayload,
+      prompt_cache_key: transformedPayload.prompt_cache_key || this.promptCacheKey,
       store: false,
       include: ["reasoning.encrypted_content"],
     };
+  }
+
+  private nextTurnId(): string {
+    this.turnCounter += 1;
+    return `${this.promptCacheKey}_turn_${this.turnCounter}`;
   }
 }
