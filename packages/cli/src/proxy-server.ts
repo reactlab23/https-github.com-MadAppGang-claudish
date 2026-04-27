@@ -44,6 +44,7 @@ import { createHandlerForProvider } from "./providers/provider-profiles.js";
 import { loadCustomEndpoints } from "./providers/custom-endpoints-loader.js";
 import { resolveDefaultProvider } from "./default-provider.js";
 import { loadConfig } from "./profile-config.js";
+import { stripVolatileCacheBusters } from "./request-sanitizer.js";
 
 /**
  * Memoized lookup of the effective default provider (resolved once per process).
@@ -504,7 +505,8 @@ export async function createProxyServer(
   app.post("/v1/messages/count_tokens", async (c) => {
     try {
       const body = await c.req.json();
-      const reqModel = body.model || "claude-3-opus-20240229";
+      const sanitizedBody = stripVolatileCacheBusters(body);
+      const reqModel = sanitizedBody.model || "claude-3-opus-20240229";
       const handler = await getHandlerForRequest(reqModel);
 
       // If native, we just forward. OpenRouter needs estimation.
@@ -515,12 +517,12 @@ export async function createProxyServer(
         const res = await fetch("https://api.anthropic.com/v1/messages/count_tokens", {
           method: "POST",
           headers,
-          body: JSON.stringify(body),
+          body: JSON.stringify(sanitizedBody),
         });
         return c.json(await res.json());
       } else {
         // OpenRouter handler logic (estimation)
-        const txt = JSON.stringify(body);
+        const txt = JSON.stringify(sanitizedBody);
         return c.json({ input_tokens: Math.ceil(txt.length / 4) });
       }
     } catch (e) {
@@ -531,10 +533,11 @@ export async function createProxyServer(
   app.post("/v1/messages", async (c) => {
     try {
       const body = await c.req.json();
-      const handler = await getHandlerForRequest(body.model);
+      const sanitizedBody = stripVolatileCacheBusters(body);
+      const handler = await getHandlerForRequest(sanitizedBody.model);
 
       // Route
-      return handler.handle(c, body);
+      return handler.handle(c, sanitizedBody);
     } catch (e) {
       log(`[Proxy] Error: ${e}`);
       return c.json(wrapAnthropicError(500, String(e)), 500);

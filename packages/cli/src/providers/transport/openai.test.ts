@@ -1,6 +1,7 @@
-import { describe, test, expect } from "bun:test";
-import { OpenAIProviderTransport } from "./openai.js";
+import { describe, expect, test } from "bun:test";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
+import { OpenAICodexTransport, buildCodexCacheCompatHeaders } from "./openai-codex.js";
+import { OpenAIProviderTransport } from "./openai.js";
 
 const mockProvider: RemoteProvider = {
   name: "opencode-zen",
@@ -75,5 +76,40 @@ describe("OpenAIProviderTransport 429 retry (#66)", () => {
 
     expect(response.status).toBe(400);
     expect(callCount).toBe(1); // No retry
+  });
+});
+
+describe("OpenAICodexTransport cache compatibility", () => {
+  const codexProvider: RemoteProvider = {
+    name: "openai-codex",
+    displayName: "OpenAI Codex",
+    baseUrl: "https://right.codes/codex",
+    apiPath: "/v1/responses",
+    transport: "openai",
+  };
+
+  test("adds a stable prompt_cache_key to cx Responses payloads", () => {
+    const transport = new OpenAICodexTransport(codexProvider, "gpt-5.4-codex", "test-key");
+
+    const first = transport.transformPayload({ model: "cx@gpt-5.4-codex", input: [] });
+    const second = transport.transformPayload({ model: "cx@gpt-5.4-codex", input: [] });
+
+    expect(first.prompt_cache_key).toBeString();
+    expect(first.prompt_cache_key).toBe(second.prompt_cache_key);
+    expect(first.prompt_cache_key).toStartWith("claudish_codex_");
+  });
+
+  test("builds Codex cache transport headers from the prompt cache key", () => {
+    const headers = buildCodexCacheCompatHeaders("claudish_codex_test", "turn-1");
+
+    expect(headers.session_id).toBe("claudish_codex_test");
+    expect(headers["x-client-request-id"]).toBe("claudish_codex_test");
+    expect(headers["x-codex-window-id"]).toBe("claudish_codex_test:0");
+    expect(headers.originator).toBe("codex_exec");
+    expect(headers["User-Agent"]).toContain("codex_exec/");
+
+    const metadata = JSON.parse(headers["x-codex-turn-metadata"]);
+    expect(metadata.session_id).toBe("claudish_codex_test");
+    expect(metadata.turn_id).toBe("turn-1");
   });
 });
